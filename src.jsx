@@ -39,7 +39,7 @@ async function compressNoteImage(file) {
   }
 }
 
-function PrivateNoteImage({ path, alt, title }) {
+function PrivateNoteImage({ path, blob, alt, title }) {
   const [source, setSource] = useState(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -47,11 +47,15 @@ function PrivateNoteImage({ path, alt, title }) {
     let objectUrl;
     async function loadImage() {
       try {
-        if (!supabase) throw new Error('Sign-in required');
-        const { data, error } = await supabase.storage.from(imageBucket).download(path);
-        if (error) throw error;
+        let image = blob;
+        if (!image) {
+          if (!supabase) throw new Error('Sign-in required');
+          const { data, error } = await supabase.storage.from(imageBucket).download(path);
+          if (error) throw error;
+          image = data;
+        }
         if (!active) return;
-        objectUrl = URL.createObjectURL(data);
+        objectUrl = URL.createObjectURL(image);
         setSource(objectUrl);
       } catch {
         if (active) setFailed(true);
@@ -62,21 +66,26 @@ function PrivateNoteImage({ path, alt, title }) {
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [path]);
+  }, [path, blob]);
 
   if (failed) return <span className="muted">Could not load image{alt && ' (' + alt + ')'}.</span>;
   return source ? <img src={source} alt={alt} title={title} /> : <span className="muted">Loading image…</span>;
 }
 
-const noteMarkdownComponents = {
-  img({ node, src, alt = '', title }) {
-    if (src?.startsWith(imagePrefix)) {
-      const path = src.slice(imagePrefix.length);
-      return <PrivateNoteImage key={path} path={path} alt={alt} title={title} />;
-    }
-    return <img src={src} alt={alt} title={title} loading="lazy" />;
-  },
-};
+function NoteMarkdown({ children, attachments }) {
+  const components = React.useMemo(() => ({
+    img({ src, alt = '', title }) {
+      if (src?.startsWith(imagePrefix)) {
+        const path = src.slice(imagePrefix.length);
+        const blob = attachments?.find((item) => item.path === path)?.blob;
+        return <PrivateNoteImage key={path} path={path} blob={blob} alt={alt} title={title} />;
+      }
+      return <img src={src} alt={alt} title={title} loading="lazy" />;
+    },
+  }), [attachments]);
+
+  return <Markdown remarkPlugins={[remarkGfm]} components={components}>{children}</Markdown>;
+}
 
 const sample = {
   workspaces: [{ id: 'python', name: 'Python' }, { id: 'node', name: 'Node.js' }],
@@ -228,6 +237,54 @@ function MindMap({ workspace, topics, selected, editing, onSelect, onEdit, onAdd
 }
 
 
+const minTreeWidth = 30;
+const maxTreeWidth = 72;
+
+function PaneDivider({ width, onResize }) {
+  function resize(value) {
+    onResize(Math.min(maxTreeWidth, Math.max(minTreeWidth, Math.round(value))));
+  }
+
+  function resizeFromPointer(event) {
+    const { left, width: available } = event.currentTarget.parentElement.getBoundingClientRect();
+    resize((event.clientX - left) / available * 100);
+  }
+
+  return <div className="pane-divider" role="separator" tabIndex={0}
+    aria-label="Resize tree and notes" aria-orientation="vertical" aria-controls="topic-drawer"
+    aria-valuemin={minTreeWidth} aria-valuemax={maxTreeWidth} aria-valuenow={width}
+    aria-valuetext={width + '% tree width'}
+    onPointerDown={(event) => {
+      if (event.button !== 0) return;
+      event.currentTarget.focus();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      resizeFromPointer(event);
+    }}
+    onPointerMove={(event) => {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) resizeFromPointer(event);
+    }}
+    onKeyDown={(event) => {
+      const target = { ArrowLeft: width - 2, ArrowRight: width + 2, Home: minTreeWidth, End: maxTreeWidth }[event.key];
+      if (target === undefined) return;
+      event.preventDefault();
+      resize(target);
+    }} />;
+}
+
+function ExpandedNotes({ topic, close }) {
+  const ref = React.useRef(null);
+  useEffect(() => { ref.current.showModal(); }, []);
+  return <dialog className="expanded-notes" ref={ref} aria-labelledby="expanded-notes-title" onClose={close}>
+    <header className="heading">
+      <h2 id="expanded-notes-title">{topic.name}</h2>
+      <button type="button" aria-label="Close expanded notes" autoFocus onClick={() => ref.current.close()}>Close</button>
+    </header>
+    <article className="markdown">
+      {topic.notes.trim() ? <NoteMarkdown>{topic.notes}</NoteMarkdown> : <p className="muted">No notes yet.</p>}
+    </article>
+  </dialog>;
+}
+
 function App() {
   const [session, setSession] = useState(undefined);
   const [data, setData] = useState(() => {
@@ -239,6 +296,7 @@ function App() {
   const [workspaceId, setWorkspaceId] = useState(null);
   const [topicId, setTopicId] = useState(null);
   const [tab, setTab] = useState('notes');
+  const [treeWidth, setTreeWidth] = useState(60);
   const [editingMap, setEditingMap] = useState(false);
   const [editor, setEditor] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -433,7 +491,7 @@ function App() {
         <button onClick={() => open({ kind: 'workspace', name: '' })}>+ New tab</button>
       </nav>
       {error && !editor && <p role="alert" className="error">{error}</p>}
-      <div className={'layout' + (topic ? ' with-drawer' : '')}>
+      <div className={'layout' + (topic ? ' with-drawer' : '')} style={{ '--tree-width': treeWidth + '%' }}>
         <section className="panel outline">
           <div className="heading"><h1>{workspace ? 'Topics' : 'Workspaces'}</h1>
             {workspace && <div className="map-actions">
@@ -450,7 +508,8 @@ function App() {
               open({ kind: 'edit-topic', id, name: node.name, parent: node.parent_id });
             }} onAdd={(parent) => open({ kind: 'topic', name: '', parent })} /> : <p className="muted">Create a tab for a subject you want to revise.</p>}
         </section>
-        {topic && <aside className="panel drawer" aria-label={topic.name + ' topic'}>
+        {topic && <PaneDivider width={treeWidth} onResize={setTreeWidth} />}
+        {topic && <aside id="topic-drawer" className="panel drawer" aria-label={topic.name + ' topic'}>
           <div className="heading"><h2>{topic.name}</h2><button className="icon" aria-label="Close topic" onClick={() => select(null)}>×</button></div>
           <nav className="detail-tabs" aria-label="Topic sections">
             <button aria-pressed={tab === 'notes'} onClick={() => setTab('notes')}>Notes</button>
@@ -458,8 +517,12 @@ function App() {
           </nav>
           <div className="drawer-content" key={topic.id + tab}>
             {tab === 'notes' ? <>
-              <div className="actions"><button onClick={() => open({ kind: 'notes', id: topic.id, notes: topic.notes })}>Edit notes</button></div>
-              {topic.notes.trim() ? <article className="markdown"><Markdown remarkPlugins={[remarkGfm]} components={noteMarkdownComponents}>{topic.notes}</Markdown></article> :
+              <div className="actions">
+                <button type="button" aria-label="Open notes in a larger view" title="Open larger view"
+                  onClick={() => open({ kind: 'expanded-notes' })}>{'<>'}</button>
+                <button onClick={() => open({ kind: 'notes', id: topic.id, notes: topic.notes })}>Edit notes</button>
+              </div>
+              {topic.notes.trim() ? <article className="markdown"><NoteMarkdown>{topic.notes}</NoteMarkdown></article> :
                 <p className="muted">Add your Markdown notes for this topic.</p>}
             </> : <>
               <div className="actions">
@@ -481,7 +544,8 @@ function App() {
         </aside>}
       </div>
     </main>
-    {editor?.kind === 'import-questions' ? <QuestionImport topic={topic} busy={busy} error={error}
+    {editor?.kind === 'expanded-notes' && topic ? <ExpandedNotes topic={topic} close={() => setEditor(null)} /> :
+      editor?.kind === 'import-questions' ? <QuestionImport topic={topic} busy={busy} error={error}
       onImport={importQuestions} onBack={() => setError('')}
       close={() => { if (!busy) { setEditor(null); setError(''); } }} /> : editor && <Editor editor={editor} data={data} topics={topics} change={change} busy={busy} error={error} save={save}
       onDelete={deleteBranch} onAddNoteImages={supabase ? addNoteImages : undefined}
@@ -540,14 +604,21 @@ function QuestionImport({ topic, busy, error, onImport, onBack, close }) {
 
 function Editor({ editor, data, topics, change, busy, error, save, onDelete, onAddNoteImages, close }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showPreview, setShowPreview] = useState(false);
+  const editingNotes = editor.kind === 'notes';
   const editingTopic = editor.kind === 'edit-topic';
   const descendants = editingTopic ? branchIds(topics, editor.id) : null;
   const ref = React.useRef(null);
   useEffect(() => { ref.current.showModal(); }, []);
   const title = { workspace: 'New workspace tab', topic: editor.parent ? 'Add subtopic' : 'Add topic', 'edit-topic': 'Edit topic', notes: 'Edit notes', question: editor.id ? 'Edit question' : 'Add question' }[editor.kind];
-  return <dialog ref={ref} aria-labelledby="editor-title" onCancel={(event) => { event.preventDefault(); close(); }}>
+  return <dialog ref={ref} className={editingNotes ? 'notes-dialog' : undefined} aria-labelledby="editor-title" onCancel={(event) => { event.preventDefault(); close(); }}>
     <form onSubmit={confirmDelete ? (event) => { event.preventDefault(); onDelete(); } : save}>
-      <h2 id="editor-title">{title}</h2>
+      <div className="heading">
+        <h2 id="editor-title">{title}</h2>
+        {editingNotes && <button type="button" aria-pressed={showPreview} onClick={() => setShowPreview(!showPreview)}>
+          {showPreview ? 'Hide preview' : 'Preview'}
+        </button>}
+      </div>
       <fieldset disabled={busy} className="fields">
         {!confirmDelete && ['workspace', 'topic', 'edit-topic'].includes(editor.kind) && <label>Name<input autoFocus required value={editor.name} onChange={(event) => change('name', event.target.value)} /></label>}
         {editingTopic && !confirmDelete && <label>Move branch under
@@ -560,8 +631,19 @@ function Editor({ editor, data, topics, change, busy, error, save, onDelete, onA
           </select>
         </label>}
         {confirmDelete && <p>Delete <strong>{topics.find((node) => node.id === editor.id)?.name}</strong> and all its subtopics? This removes {descendants.size} {descendants.size === 1 ? 'topic' : 'topics'} and their notes.</p>}
-        {editor.kind === 'notes' && <>
-          <label>Markdown<textarea autoFocus rows="12" value={editor.notes} onChange={(event) => change('notes', event.target.value)} /></label>
+        {editingNotes && <>
+          <div className={'notes-editor' + (showPreview ? ' with-preview' : '')}>
+            <label>Markdown
+              <textarea autoFocus rows={16} value={editor.notes} onChange={(event) => change('notes', event.target.value)} />
+            </label>
+            {showPreview && <section className="notes-preview" aria-labelledby="notes-preview-title">
+              <h3 id="notes-preview-title">Preview</h3>
+              <div className="markdown">
+                {editor.notes.trim() ? <NoteMarkdown attachments={editor.attachments}>{editor.notes}</NoteMarkdown> :
+                  <p className="muted">Your preview will appear here.</p>}
+              </div>
+            </section>}
+          </div>
           {onAddNoteImages && <>
             <label>Upload images
               <input type="file" multiple accept={Object.keys(imageTypes).join(',')} aria-describedby="note-image-hint"
