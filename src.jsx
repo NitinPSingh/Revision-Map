@@ -10,6 +10,74 @@ const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
 const supabase = url && key ? createClient(url, key) : null;
 const empty = { workspaces: [], topics: [], questions: [] };
 const storageKey = 'revision-map-v1';
+const imageBucket = 'revision-note-images';
+const imagePrefix = './note-image/';
+const imageLimit = 5 * 1024 * 1024;
+const imageTypes = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+};
+
+async function compressNoteImage(file) {
+  if (!Object.hasOwn(imageTypes, file.type) || !file.size) {
+    throw new Error('Choose a JPEG, PNG, WebP, or GIF image.');
+  }
+  if (file.type === 'image/gif') return file;
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('This browser could not prepare the image.');
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const compressed = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.82));
+    if (!compressed) throw new Error('This browser could not compress the image.');
+    return scale === 1 && compressed.size >= file.size ? file : compressed;
+  } finally {
+    bitmap.close();
+  }
+}
+
+function PrivateNoteImage({ path, alt, title }) {
+  const [source, setSource] = useState(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    let objectUrl;
+    async function loadImage() {
+      try {
+        if (!supabase) throw new Error('Sign-in required');
+        const { data, error } = await supabase.storage.from(imageBucket).download(path);
+        if (error) throw error;
+        if (!active) return;
+        objectUrl = URL.createObjectURL(data);
+        setSource(objectUrl);
+      } catch {
+        if (active) setFailed(true);
+      }
+    }
+    loadImage();
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [path]);
+
+  if (failed) return <span className="muted">Could not load image{alt && ' (' + alt + ')'}.</span>;
+  return source ? <img src={source} alt={alt} title={title} /> : <span className="muted">Loading image…</span>;
+}
+
+const noteMarkdownComponents = {
+  img({ node, src, alt = '', title }) {
+    if (src?.startsWith(imagePrefix)) {
+      const path = src.slice(imagePrefix.length);
+      return <PrivateNoteImage key={path} path={path} alt={alt} title={title} />;
+    }
+    return <img src={src} alt={alt} title={title} loading="lazy" />;
+  },
+};
+
 const sample = {
   workspaces: [{ id: 'python', name: 'Python' }, { id: 'node', name: 'Node.js' }],
   topics: [
@@ -33,6 +101,35 @@ async function load() {
   return { workspaces, topics, questions: questions.map(({ question_topics, ...question }) => ({
     ...question, tags: question_topics.map((link) => link.topic_id),
   })) };
+}
+
+const questionImportExample = JSON.stringify([
+  { prompt: 'What is the GIL?', answer: 'The **Global Interpreter Lock**.' },
+  { prompt: 'Why can threads help with I/O-bound work?' },
+], null, 2);
+
+function parseQuestionImport(raw) {
+  let entries;
+  try { entries = JSON.parse(raw); }
+  catch { throw new Error('Enter valid JSON. Check for missing quotes or trailing commas.'); }
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new Error('Enter a JSON array with at least one question.');
+  }
+  return entries.map((entry, index) => {
+    const label = 'Question ' + (index + 1);
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(label + ' must be an object.');
+    }
+    if (typeof entry.prompt !== 'string' || !entry.prompt.trim()) {
+      throw new Error(label + ' needs a non-empty "prompt" string.');
+    }
+    if (Object.hasOwn(entry, 'answer') && typeof entry.answer !== 'string') {
+      throw new Error(label + ' needs a string for "answer", or you can omit it.');
+    }
+    const unknown = Object.keys(entry).find((key) => key !== 'prompt' && key !== 'answer');
+    if (unknown) throw new Error(label + ' has an unrecognized field: ' + unknown);
+    return { prompt: entry.prompt.trim(), answer: entry.answer ?? '' };
+  });
 }
 
 function branchIds(topics, root) {
@@ -213,6 +310,35 @@ function App() {
     });
   }
 
+  function importQuestions(entries) {
+    return perform(async () => {
+      const rows = entries.map((entry) => ({ id: crypto.randomUUID(), ...entry }));
+      const next = {
+        ...data,
+        questions: [...data.questions, ...rows.map((row) => ({ ...row, tags: [topic.id] }))],
+      };
+      await persist(next, supabase?.rpc('import_topic_questions', { topic: topic.id, items: rows }));
+    });
+  }
+
+  function addNoteImages(files) {
+    return perform(async () => {
+      const attachments = [];
+      for (const file of files) {
+        const blob = await compressNoteImage(file);
+        if (blob.size > imageLimit) throw new Error(file.name + ' exceeds the 5 MB image limit after compression.');
+        const path = userId + '/' + editor.id + '/' + crypto.randomUUID() + '.' + imageTypes[blob.type];
+        const alt = file.name.replace(/[\\[\]\r\n]/g, ' ');
+        attachments.push({ path, blob, markdown: '![' + alt + '](' + imagePrefix + path + ')' });
+      }
+      setEditor((current) => ({
+        ...current,
+        notes: [current.notes.trimEnd(), ...attachments.map((item) => item.markdown)].filter(Boolean).join('\n\n'),
+        attachments: [...(current.attachments ?? []), ...attachments],
+      }));
+    });
+  }
+
   function save(event) {
     event.preventDefault();
     const { kind, id = crypto.randomUUID(), name, parent, notes, prompt, answer, tags } = editor;
@@ -244,6 +370,13 @@ function App() {
         next = { ...data, topics: data.topics.map((item) => item.id === id ? { ...item, ...changes } : item) };
         operation = supabase?.from('topics').update(changes).eq('id', id).select('id').single();
       } else if (kind === 'notes') {
+        for (const { path, blob } of editor.attachments ?? []) {
+          if (!notes.includes(imagePrefix + path)) continue;
+          const { error: failure } = await supabase.storage.from(imageBucket).upload(path, blob, {
+            contentType: blob.type, upsert: true,
+          });
+          if (failure) throw failure;
+        }
         next = { ...data, topics: data.topics.map((item) => item.id === id ? { ...item, notes } : item) };
         operation = supabase?.from('topics').update({ notes }).eq('id', id).select('id').single();
       } else {
@@ -326,10 +459,13 @@ function App() {
           <div className="drawer-content" key={topic.id + tab}>
             {tab === 'notes' ? <>
               <div className="actions"><button onClick={() => open({ kind: 'notes', id: topic.id, notes: topic.notes })}>Edit notes</button></div>
-              {topic.notes.trim() ? <article className="markdown"><Markdown remarkPlugins={[remarkGfm]}>{topic.notes}</Markdown></article> :
+              {topic.notes.trim() ? <article className="markdown"><Markdown remarkPlugins={[remarkGfm]} components={noteMarkdownComponents}>{topic.notes}</Markdown></article> :
                 <p className="muted">Add your Markdown notes for this topic.</p>}
             </> : <>
-              <div className="actions"><button className="primary" onClick={() => open({ kind: 'question', prompt: '', answer: '', tags: [topic.id] })}>+ Question</button></div>
+              <div className="actions">
+                <button onClick={() => open({ kind: 'import-questions' })}>Import JSON</button>
+                <button className="primary" onClick={() => open({ kind: 'question', prompt: '', answer: '', tags: [topic.id] })}>+ Question</button>
+              </div>
               {questions.length ? questions.map((question) => <article key={question.id} className="question">
                 <div className="question-title"><h3>{question.prompt}</h3><button onClick={() => open({ ...question, kind: 'question' })}>Edit</button></div>
                 <div className="tags">{question.tags.map((tag) => {
@@ -345,13 +481,64 @@ function App() {
         </aside>}
       </div>
     </main>
-    {editor && <Editor editor={editor} data={data} topics={topics} change={change} busy={busy} error={error} save={save}
-      onDelete={deleteBranch}
+    {editor?.kind === 'import-questions' ? <QuestionImport topic={topic} busy={busy} error={error}
+      onImport={importQuestions} onBack={() => setError('')}
+      close={() => { if (!busy) { setEditor(null); setError(''); } }} /> : editor && <Editor editor={editor} data={data} topics={topics} change={change} busy={busy} error={error} save={save}
+      onDelete={deleteBranch} onAddNoteImages={supabase ? addNoteImages : undefined}
       close={() => { if (!busy) { setEditor(null); setError(''); } }} />}
   </>;
 }
 
-function Editor({ editor, data, topics, change, busy, error, save, onDelete, close }) {
+function QuestionImport({ topic, busy, error, onImport, onBack, close }) {
+  const ref = React.useRef(null);
+  const [raw, setRaw] = useState('');
+  const [preview, setPreview] = useState(null);
+  const [validation, setValidation] = useState('');
+  useEffect(() => { ref.current.showModal(); }, []);
+
+  function submit(event) {
+    event.preventDefault();
+    if (preview) return onImport(preview);
+    try {
+      setPreview(parseQuestionImport(raw));
+      setValidation('');
+    } catch (failure) {
+      setValidation(failure.message);
+    }
+  }
+
+  return <dialog ref={ref} aria-labelledby="import-title" onCancel={(event) => { event.preventDefault(); close(); }}>
+    <form onSubmit={submit}>
+      <h2 id="import-title">Import questions</h2>
+      <p className="import-topic">Topic <strong>{topic.name}</strong></p>
+      {preview ? <ol className="import-preview" aria-label="Question preview">
+        {preview.map(({ prompt, answer }, index) => <li key={index}>
+          <strong>{prompt}</strong>
+          {answer.trim() ? <div className="markdown"><Markdown remarkPlugins={[remarkGfm]}>{answer}</Markdown></div> :
+            <p className="muted">No answer</p>}
+        </li>)}
+      </ol> : <>
+        <label>JSON questions<textarea className="import-json" autoFocus rows={9}
+          value={raw} onChange={(event) => { setRaw(event.target.value); setValidation(''); }} spellCheck={false} /></label>
+        <details className="import-example">
+          <summary>Example JSON</summary>
+          <pre>{questionImportExample}</pre>
+          <button type="button" onClick={() => { setRaw(questionImportExample); setValidation(''); }}>Use example</button>
+        </details>
+      </>}
+      {(validation || error) && <p className="error" role="alert">{validation || error}</p>}
+      <div className="actions">
+        <button type="button" onClick={close} disabled={busy}>Cancel</button>
+        {preview && <button type="button" disabled={busy} onClick={() => { setPreview(null); onBack(); }}>Back to JSON</button>}
+        <button className="primary" disabled={busy}>{busy ? 'Importing…' : preview
+          ? 'Import ' + preview.length + (preview.length === 1 ? ' question' : ' questions')
+          : 'Preview questions'}</button>
+      </div>
+    </form>
+  </dialog>;
+}
+
+function Editor({ editor, data, topics, change, busy, error, save, onDelete, onAddNoteImages, close }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const editingTopic = editor.kind === 'edit-topic';
   const descendants = editingTopic ? branchIds(topics, editor.id) : null;
@@ -373,7 +560,20 @@ function Editor({ editor, data, topics, change, busy, error, save, onDelete, clo
           </select>
         </label>}
         {confirmDelete && <p>Delete <strong>{topics.find((node) => node.id === editor.id)?.name}</strong> and all its subtopics? This removes {descendants.size} {descendants.size === 1 ? 'topic' : 'topics'} and their notes.</p>}
-        {editor.kind === 'notes' && <label>Markdown<textarea autoFocus rows="12" value={editor.notes} onChange={(event) => change('notes', event.target.value)} /></label>}
+        {editor.kind === 'notes' && <>
+          <label>Markdown<textarea autoFocus rows="12" value={editor.notes} onChange={(event) => change('notes', event.target.value)} /></label>
+          {onAddNoteImages && <>
+            <label>Upload images
+              <input type="file" multiple accept={Object.keys(imageTypes).join(',')} aria-describedby="note-image-hint"
+                onChange={(event) => {
+                  const files = Array.from(event.currentTarget.files);
+                  event.currentTarget.value = '';
+                  if (files.length) onAddNoteImages(files);
+                }} />
+            </label>
+            <p className="muted" id="note-image-hint">Images are prepared on your device and uploaded when you save. Up to 5 MB per image after compression.</p>
+          </>}
+        </>}
         {editor.kind === 'question' && <>
           <label>Question<textarea autoFocus required rows="3" value={editor.prompt} onChange={(event) => change('prompt', event.target.value)} /></label>
           <label>Answer (optional Markdown)<textarea rows="4" value={editor.answer} onChange={(event) => change('answer', event.target.value)} /></label>

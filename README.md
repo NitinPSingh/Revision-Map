@@ -24,3 +24,15 @@ If you applied an earlier version of the schema, run `topic-edit-migration.sql` 
 ## Use the app
 
 Create a workspace with **New tab**. Select **Edit map** to add a root topic with **+ Topic** or add a child with the plus on a node. Use the Edit button on a node in edit mode to rename it, choose a new parent for the whole branch, or delete the branch after confirmation. Select **Done editing** to return to revision. The workspace is the root of a left-to-right mind map. Drag empty canvas space or scroll to explore larger branches. Use the zoom buttons to change the scale. Each workspace opens with only its top-level topics visible. Click a circular child count to reveal the next level or collapse that branch. Select any topic name to open its drawer, including parent topics. The workspace root has no drawer. Use **Edit notes** to write Markdown. In **Questionnaire**, add a prompt and an optional Markdown answer. The current topic is selected as a tag by default, and you can select other topics across workspaces. An answer stays collapsed until you reveal it.
+
+## Import questions
+
+Open a topic's **Questionnaire** and select **Import JSON**. Paste an array of objects with a required string `prompt` and an optional Markdown string `answer`. Review the preview and then import the batch. Every new question is tagged with the open topic.
+
+For an existing Supabase project, run `question-import-migration.sql` once in the SQL Editor before using bulk import. New projects get the function from `schema.sql`.
+
+## Images in notes
+
+In **Edit notes**, choose **Upload images** to attach JPEG, PNG, WebP, or GIF files. Still images are resized to a longest edge of 1600 px when needed and encoded in WebP when the browser supports it. GIFs keep their animation. The limit is 5 MiB per image after processing. Save the notes to upload the images privately.
+
+For an existing Supabase project, run `note-images-migration.sql` in the SQL Editor. New projects get the private bucket and access policies from `schema.sql`.
